@@ -1,1 +1,96 @@
+CREATE OR REPLACE PROCEDURE run_bip_report
+IS
+  l_soap_payload  VARCHAR2(32000) := q'[  
+<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" xmlns:pub="http://xmlns.oracle.com/oxp/service/PublicReportService">
+    <soap:Header/>
+    <soap:Body>
+       <pub:runReport>
+          <pub:reportRequest>
+             <pub:attributeFormat>csv</pub:attributeFormat>
+             <!-- Update with your BI Publisher report path -->
+             <pub:reportAbsolutePath>/Custom/Your_Folder/Your_Subfolder/Your_Report.xdo</pub:reportAbsolutePath>
+             <pub:sizeOfDataChunkDownload>-1</pub:sizeOfDataChunkDownload>
+          </pub:reportRequest>
+       </pub:runReport>
+    </soap:Body>
+</soap:Envelope>]';
 
+  l_xml_response  CLOB;
+  l_base64_csv    CLOB;
+  l_csv_blob      BLOB;
+
+BEGIN
+  -- Set HTTP Headers
+  apex_web_service.set_request_headers(
+    p_name_01  => 'Accept-Encoding',
+    p_value_01 => 'x-gzip',
+    p_name_02  => 'SOAPAction',
+    p_value_02 => 'submitRequest',
+    p_name_03  => 'Content-Type',
+    p_value_03 => 'application/soap+xml;charset=UTF-8',
+    p_reset    => TRUE
+  );
+
+  -- Call BI Publisher using APEX Credential (replace 'Cred_call' with your credential static ID)
+  l_xml_response := apex_web_service.make_rest_request(
+    p_url                   => 'https://your-environment-url/xmlpserver/services/ExternalReportWSSService', 
+    p_http_method           => 'POST', 
+    p_body                  => l_soap_payload,
+    p_credential_static_id  => 'Cred_call'
+  );
+
+  -- Check HTTP Status Code
+  IF apex_web_service.g_status_code = 200 THEN
+    -- Extract Base64 CSV Content
+    SELECT x.reportBytes INTO l_base64_csv
+    FROM XMLTABLE(
+      xmlnamespaces(
+        'http://www.w3.org/2003/05/soap-envelope' AS "env",
+        'http://xmlns.oracle.com/oxp/service/PublicReportService' AS "ns2"
+      ),
+      '/env:Envelope/env:Body/ns2:runReportResponse/ns2:runReportReturn'
+      PASSING xmltype(l_xml_response)
+      COLUMNS reportBytes CLOB PATH 'ns2:reportBytes'
+    ) x;
+
+    -- Convert Base64 to BLOB
+    l_csv_blob := apex_web_service.clobbase642blob(l_base64_csv);
+
+    -- Merge data into target table (replace with your table name)
+    FOR rec IN (
+      SELECT TO_NUMBER(col001) AS request_id, 
+             TO_TIMESTAMP_TZ(REPLACE(col002, 'T', ' '), 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM') AS process_start,
+             TO_TIMESTAMP_TZ(REPLACE(col003, 'T', ' '), 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM') AS process_end
+      FROM TABLE(
+        apex_data_parser.parse(
+          p_content            => l_csv_blob,
+          p_file_name          => 'BIP.csv',
+          p_file_type          => apex_data_parser.c_file_type_csv,
+          p_fix_excel_precision => 'Y',
+          p_detect_data_types  => 'N',
+          p_skip_rows          => 1
+        )
+      )
+    ) LOOP
+      -- Perform a MERGE operation
+      MERGE INTO YOUR_TARGET_TABLE t
+      USING (SELECT rec.request_id AS request_id, rec.process_start AS process_start, rec.process_end AS process_end FROM dual) src
+      ON (t.REQUEST_ID = src.request_id)
+      WHEN MATCHED THEN
+        UPDATE SET t.PROCESS_START = src.process_start, 
+                   t.PROCESS_END = src.process_end
+      WHEN NOT MATCHED THEN
+        INSERT (REQUEST_ID, PROCESS_START, PROCESS_END) 
+        VALUES (src.request_id, src.process_start, src.process_end);
+
+      -- Optional: Print confirmation for debugging
+      DBMS_OUTPUT.PUT_LINE('Merged Request ID: ' || rec.request_id);
+    END LOOP;
+
+    -- Commit the transaction
+    COMMIT;
+  ELSE
+    DBMS_OUTPUT.PUT_LINE('Error: ' || apex_web_service.g_status_code);
+  END IF;
+END run_bip_report;
+/
